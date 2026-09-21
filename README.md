@@ -39,7 +39,8 @@ docker compose up -d
 
 Then open **http://localhost:8787**. If the host has Python with tkinter, the
 always-on-top desktop panel starts itself with your next Claude session too —
-see [The desktop panel](#the-desktop-panel).
+see [The desktop panel](#the-desktop-panel). If it does not, the browser
+panel tells you why, with the one command that fixes it.
 
 **Restart any Claude Code sessions you already have open.** Sessions that were
 running before you installed it *do* appear straight away — the panel reads
@@ -103,9 +104,30 @@ project runs on your machine.** It appears with your next Claude session,
 which is when there is something to show.
 
 It needs Python with **tkinter** on the host — the standard python.org
-installer includes it. Without it nothing happens and the browser panel carries
-on as before. To keep the browser panel only, set `TRAFFICLIGHT_DESKTOP_PANEL:
-"0"` in `docker-compose.yml`.
+installer includes it. Debian, Ubuntu, Pop!\_OS and Mint split it out into a
+package of its own, and Homebrew's Python leaves it out too, so on those the
+panel cannot start until you add it. **You will be told**, rather than left
+wondering: the hook that tried reports back, the browser panel shows a banner
+with the exact command for your distribution, and you get one desktop
+notification per `docker compose up`. The browser panel carries on as before
+in the meantime.
+
+| Host                              | Fix                                    |
+| --------------------------------- | -------------------------------------- |
+| Debian, Ubuntu, Pop!\_OS, Mint    | `sudo apt install python3-tk`          |
+| Fedora, RHEL, Rocky               | `sudo dnf install python3-tkinter`     |
+| Arch, Manjaro                     | `sudo pacman -S tk`                    |
+| openSUSE                          | `sudo zypper install python3-tk`       |
+| macOS with Homebrew Python        | `brew install python-tk`               |
+| Windows, macOS python.org build   | Already included; on Windows re-run the installer and tick *tcl/tk* if it was unticked |
+
+Then start a new Claude session and the panel appears. Nothing in the
+container can do this step for you: the panel is a window on *your* machine,
+so the package has to be on your machine, and a container has no way to
+install one there. `python install.py` runs on the host and does offer to run
+the command for you (`--install-tk` says yes without asking, `--no-install-tk`
+never asks). To keep the browser panel only, set `TRAFFICLIGHT_DESKTOP_PANEL:
+"0"` in `docker-compose.yml`, and nothing is staged or mentioned.
 
 Only one ever runs, whoever started it: the panel heartbeats a lock file, so
 `python run.py` and the hooks cannot end up with a panel each.
@@ -121,6 +143,7 @@ By hand, if you prefer:
 ```bash
 python run.py              # start the server, then the panel
 python install.py          # the above, plus a login item, so it is up from login
+                           # (offers to install tkinter if this Python lacks it)
 python install.py --check  # what is installed, and is it healthy
 python install.py --remove # undo everything
 ```
@@ -169,6 +192,7 @@ browser grants on a click rather than a preference.
 | Docker + `curl`\*       | Same — the server reads the transcripts itself      |
 | Docker + Python         | All of the above, plus a closed session leaving the panel within seconds\*\*\* |
 | Docker + Python + tkinter | **The desktop panel, started for you**: click-to-focus, chimes, minimise badge |
+| Docker + Python, no tkinter | As Docker + Python, plus a banner in the browser panel and one desktop notification saying which package adds tkinter |
 
 \* `curl` ships with Windows 10+, macOS and most Linux distributions. The
 generated hook launcher tries `py`, `python`, `python3`, then `curl`, and
@@ -211,7 +235,9 @@ Host                                Docker
   itself: check that the process behind a registry entry is still running.
 * **Desktop panel launcher** — `hooks/desktop_panel.py`, the same idea for the
   other thing a container cannot do: put a window on your screen. One panel at
-  a time, and it respects a deliberate quit.
+  a time, and it respects a deliberate quit. When it cannot start one — no
+  tkinter — it reports that to the server with every event, so the browser
+  panel can show the fix, and notifies once per `docker compose up`.
 * **Token reader** — `hooks/transcript.py` tails the session's transcript
   JSONL, keeping a byte offset per session so each hook parses only what was
   appended (~10 ms, not a full re-read of a multi-megabyte file). It also picks
@@ -475,6 +501,8 @@ python scripts/demo.py        # drive three fake sessions through every state
 curl http://127.0.0.1:8787/sessions
 curl http://127.0.0.1:8787/healthz     # "host_watcher": is anything checking
                                        # that the listed sessions are alive?
+                                       # "desktop_panel": the host's word on the
+                                       # desktop panel, and the fix if it cannot start
 curl http://127.0.0.1:8787/settings    # the sound, volume and theme both
                                        # panels are using
 ```
@@ -529,5 +557,8 @@ rewrites `/src` into a Windows path.) Nothing in the suite touches your real
 * Sound, volume and theme are shared between the panels and stored in
   `~/.claude/claude-trafficlight/panel-settings.json`; size and position stay
   per panel.
-* On Linux, click-to-focus needs `wmctrl` or `xdotool`, and chimes need one of
-  `paplay` / `aplay` / `ffplay`. `install.py --check` tells you what is missing.
+* On Linux, click-to-focus works out of the box under X11 (and for XWayland
+  windows under Wayland) - the panel talks to the X server through libX11.
+  Wayland-native terminals cannot be raised that way; `wmctrl` or `xdotool`
+  are tried when installed. Chimes need one of `paplay` / `aplay` / `ffplay`.
+  `install.py --check` tells you what is missing.

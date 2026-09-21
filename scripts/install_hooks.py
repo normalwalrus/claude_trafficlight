@@ -52,7 +52,7 @@ SETTINGS = os.path.join(CLAUDE_HOME, "settings.json")
 # container installs the same payload without knowing where the host repo is.
 PAYLOAD_DIRNAME = "claude-trafficlight"
 PAYLOAD_FILES = ("claude_light_hook.py", "transcript.py",
-                 "session_watch.py", "desktop_panel.py")
+                 "session_watch.py", "desktop_panel.py", "x11util.py")
 
 # The desktop panel, staged into a subdirectory of the payload when it is
 # wanted. Nothing in a container can draw a window, so this is how the panel

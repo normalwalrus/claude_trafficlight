@@ -53,6 +53,7 @@ def main():
                 ok=True, geom=geom, h=height,
                 x=p.root.winfo_x(), y=p.root.winfo_y(),
                 screen=[p.root.winfo_screenwidth(), p.root.winfo_screenheight()],
+                monitor=list(p.monitor_bounds()),
                 offscreen=p.root.winfo_y() + height > p.root.winfo_screenheight(),
                 texts=[p.canvas.itemcget(i, "text") for i in p.canvas.find_all()
                        if p.canvas.type(i) == "text"],

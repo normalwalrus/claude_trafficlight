@@ -161,6 +161,34 @@ def test_a_hanging_server_is_bounded_by_the_timeout():
 # --- payload shaping --------------------------------------------------------
 
 
+def test_a_window_less_lookup_still_passes_the_owner_on():
+    """No window yet (SessionStart fires early, or there is no display) must
+    not throw the owner pid away with it: that pid is what the panel climbs
+    the process tree from, and os.getppid() would be a dead shell."""
+    sid = "owner-only-" + str(os.getpid())
+    original = hook.find_terminal
+    hook.find_terminal = lambda: (0, 4242)
+    try:
+        eq(hook.cached_terminal(sid, "SessionStart"), (0, 4242))
+        # and nothing was cached, so a window found later still gets through
+        hook.find_terminal = lambda: (77, 88)
+        eq(hook.cached_terminal(sid, "Stop"), (77, 88))
+    finally:
+        hook.find_terminal = original
+        hook.cached_terminal(sid, "SessionEnd")
+
+
+def test_on_posix_the_recorded_pid_outlives_the_hook():
+    if sys.platform == "win32":
+        raise Skip("posix only")
+    hwnd, owner = hook.find_terminal_posix()
+    ok(isinstance(hwnd, int) and isinstance(owner, int), "ints")
+    ok(owner != os.getpid(), "must not record the hook's own pid")
+    if owner:
+        ok(os.path.exists("/proc/%d" % owner) or sys.platform == "darwin",
+           "owner %d is not alive" % owner)
+
+
 def test_posts_the_expected_body():
     collector()
     run_hook(["Stop"], payload(hook_event_name="Stop", session_id="body-1"))
@@ -171,6 +199,22 @@ def test_posts_the_expected_body():
     eq(body["project"], "my-project")
     ok(isinstance(body["pid"], int) and body["pid"] > 0, "pid")
     ok(isinstance(body["hwnd"], int), "hwnd")
+
+
+def test_the_desktop_panel_report_reaches_the_server():
+    """The browser panel can only explain a missing desktop panel if the hook
+    says what became of it. Whatever the state on this machine, it is a dict
+    with a state in it."""
+    collector()
+    run_hook(["Stop"], payload(hook_event_name="Stop", session_id="panel-1"))
+    body = _Collector.received[-1]
+    ok("panel" in body, "no panel report in the body")
+    ok(isinstance(body["panel"], dict), "report is %r" % (body["panel"],))
+    ok(body["panel"].get("state") in
+       ("off", "unstaged", "no_tk", "quit", "running", "stopped"),
+       "unknown state %r" % body["panel"].get("state"))
+    if body["panel"]["state"] == "no_tk":
+        ok(body["panel"].get("hint"), "a missing tkinter must come with the fix")
 
 
 def test_hook_event_name_wins_over_argv():

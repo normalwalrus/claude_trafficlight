@@ -252,6 +252,28 @@ class Event(BaseModel):
     # Token accounting, measured host-side by the hook: the transcript lives on
     # the host filesystem and this server runs in a container.
     usage: Optional[Dict[str, Any]] = None
+    # Whether the desktop panel is up on the host, and if not, why. Only the
+    # host can know: the panel files, the interpreter and tkinter are all there.
+    panel: Optional[Dict[str, Any]] = None
+
+
+# The keys of a panel report worth keeping, and the longest value accepted for
+# each. It is displayed verbatim in the browser, so it is bounded here.
+PANEL_REPORT_KEYS = ("state", "hint", "python", "platform")
+PANEL_REPORT_MAX = 300
+
+
+def clean_panel_report(report: Any) -> Optional[Dict[str, Any]]:
+    """The host's desktop-panel report, reduced to the strings we display."""
+    if not isinstance(report, dict) or not isinstance(report.get("state"), str):
+        return None
+    out: Dict[str, Any] = {}
+    for key in PANEL_REPORT_KEYS:
+        value = report.get(key)
+        if isinstance(value, str) and value:
+            out[key] = value[:PANEL_REPORT_MAX]
+    out["at"] = time.time()
+    return out
 
 
 class LiveReport(BaseModel):
@@ -388,6 +410,11 @@ class Store:
         # sid -> when it ended, so a registry file that outlives the session by
         # a moment cannot resurrect the row.
         self.ended: Dict[str, float] = {}
+        # The host's latest word on the desktop panel: {"state": "no_tk",
+        # "hint": "sudo apt install -y python3-tk", ...}. None until a hook
+        # that knows has reported. This is how the browser panel can show the
+        # fix for a desktop panel that never appeared.
+        self.desktop_panel: Optional[Dict[str, Any]] = None
 
     def host_live_ids(self, now: Optional[float] = None) -> Optional[Set[str]]:
         """The host's verdict, or None when it is missing or too old to use."""
@@ -414,6 +441,7 @@ class Store:
             # a snapshot is already the complete state, so a panel that joins
             # late or misses one still ends up with the current settings.
             "settings": settings.payload(),
+            "desktop_panel": self.desktop_panel,
         }
 
     def publish(self) -> None:
@@ -436,6 +464,14 @@ class Store:
     def apply(self, ev: Event) -> None:
         now = time.time()
         state = EVENT_STATE.get(ev.event, "red")
+
+        # Host-wide rather than per session, and every hook carries it, so the
+        # newest report is the truth. A hook too old to send one changes
+        # nothing.
+        if ev.panel is not None:
+            report = clean_panel_report(ev.panel)
+            if report is not None:
+                self.desktop_panel = report
 
         # An idle notification says nothing new about what the session is
         # doing, so it must not repaint the lamp. A finished session stays
@@ -684,6 +720,8 @@ async def healthz() -> Dict[str, Any]:
         "host_live": sorted(report) if report is not None else None,
         "host_report_age": (round(time.time() - store.host_live_at, 1)
                             if store.host_live is not None else None),
+        # The host's word on the desktop panel, when a hook has reported one.
+        "desktop_panel": store.desktop_panel,
     }
 
 

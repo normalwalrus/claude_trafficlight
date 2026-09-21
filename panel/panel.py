@@ -11,6 +11,8 @@ import json
 import math
 import os
 import queue
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -34,8 +36,10 @@ except Exception:
     desktop_panel = None
 import themes  # noqa: E402
 import desktop  # noqa: E402
-from desktop import foreground_window  # noqa: E402
-from winutil import focus_session, window_title, resolve_window  # noqa: E402
+# focus_session and window_title come from desktop, not winutil: winutil is the
+# Windows implementation and answers "not found" everywhere else.
+from desktop import foreground_window, focus_session, window_title  # noqa: E402
+from winutil import resolve_window  # noqa: E402
 
 SERVER = os.environ.get("CLAUDE_LIGHT_URL", "http://127.0.0.1:8787").rstrip("/")
 
@@ -321,6 +325,88 @@ class Feed(threading.Thread):
                 if self.stopped.is_set():
                     return
                 time.sleep(0.2)
+
+
+# --- monitors ------------------------------------------------------------
+#
+# Tk only knows the virtual screen: on a two-monitor desktop its "centre" is
+# the seam between them. To put the panel in the middle of one monitor the
+# panel has to ask the platform where the monitors are.
+
+
+def parse_monitors(text):
+    """(x, y, w, h, primary) per monitor in `xrandr --listmonitors` output.
+
+        Monitors: 2
+         0: +*eDP-1 1920/344x1080/194+2560+119  eDP-1
+         1: +DP-2 2560/596x1440/336+0+0  DP-2
+    """
+    out = []
+    for line in (text or "").splitlines():
+        m = re.search(r"^\s*\d+:\s+(\S+)\s+(\d+)/\d+x(\d+)/\d+\+(\d+)\+(\d+)", line)
+        if not m:
+            continue
+        name, w, h, x, y = m.groups()
+        out.append((int(x), int(y), int(w), int(h), "*" in name))
+    return out
+
+
+def _monitors_win32():
+    import ctypes
+    from ctypes import wintypes
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", RECT),
+                    ("rcWork", RECT), ("dwFlags", wintypes.DWORD)]
+
+    user32 = ctypes.windll.user32
+    out = []
+    proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                              ctypes.POINTER(RECT), ctypes.c_double)
+
+    def visit(hmon, hdc, rect, data):
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcWork      # the work area: what the taskbar leaves free
+            out.append((r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        bool(info.dwFlags & 1)))
+        return 1
+
+    user32.EnumDisplayMonitors(None, None, proc(visit), 0)
+    return out
+
+
+def monitors():
+    """Every monitor as (x, y, w, h, primary), or [] when they cannot be told
+    apart - then the whole screen is the best guess there is."""
+    try:
+        if sys.platform == "win32":
+            return _monitors_win32()
+        if sys.platform.startswith("linux"):
+            text = subprocess.run(["xrandr", "--listmonitors"], capture_output=True,
+                                  text=True, timeout=2).stdout
+            return parse_monitors(text)
+    except Exception:
+        pass
+    return []
+
+
+def pick_monitor(found, pointer):
+    """The monitor under the pointer, else the primary, else the first."""
+    for x, y, w, h, _primary in found:
+        if x <= pointer[0] < x + w and y <= pointer[1] < y + h:
+            return (x, y, w, h)
+    for x, y, w, h, primary in found:
+        if primary:
+            return (x, y, w, h)
+    if found:
+        return found[0][:4]
+    return None
 
 
 class Panel:
@@ -647,8 +733,27 @@ class Panel:
 
     # --- window placement ---------------------------------------------------
 
+    def monitor_bounds(self):
+        """(x, y, w, h) of the monitor to appear on: the one under the
+        pointer, since that is where you are looking when the panel starts.
+        The whole screen when the monitors cannot be told apart."""
+        try:
+            pointer = self.root.winfo_pointerxy()
+        except Exception:
+            pointer = (-1, -1)
+        found = pick_monitor(monitors(), pointer)
+        if found:
+            return found
+        return (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+
     def default_pos(self):
-        return self.root.winfo_screenwidth() - self.W - 24, 48
+        """Centred on the monitor, at the height it starts out with.
+
+        It grows downward as sessions appear, so it is centred at its
+        one-row size rather than around whatever it might become.
+        """
+        mx, my, mw, mh = self.monitor_bounds()
+        return mx + (mw - self.W) // 2, my + (mh - (self.HH + self.RH)) // 2
 
     def clamp(self, x, y):
         """Keep the window reachable.

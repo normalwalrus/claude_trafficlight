@@ -217,6 +217,10 @@ def cmd_install(args):
         if path:
             print("Autostart entry: " + path)
 
+    if not args.no_panel and not args.web and not runner.have_tk():
+        print("")
+        ensure_tk(args)
+
     if not args.no_panel:
         print("")
         if args.web:
@@ -227,13 +231,59 @@ def cmd_install(args):
         elif runner.launch_panel():
             print("Panel started.")
         else:
-            print("tkinter is unavailable (" + runner.tk_install_hint() + ").")
+            print("tkinter is unavailable (fix: " + runner.tk_install_hint() + ").")
             print("Falling back to the browser panel at " + runner.server_url() + "/")
             runner.open_web()
 
     print("")
     print("Done. Restart any running Claude Code sessions so the hooks apply.")
     return 0
+
+
+def ensure_tk(args):
+    """Get tkinter onto the host, with permission, when a package can do it.
+
+    This is the one part of the setup nothing in Docker can do: the panel is a
+    window on the host, so tkinter has to be installed on the host, and the
+    container has no way to run apt there. The installer does run there, and
+    with the user present, so it asks. --install-tk answers yes for scripted
+    runs; --no-install-tk never asks.
+    """
+    command = runner.tk_install_command()
+    hint = runner.tk_install_hint()
+    if not command:
+        print("The desktop panel needs tkinter, which this Python lacks.")
+        print("  Fix: " + hint)
+        return False
+    print("The desktop panel needs tkinter, which this Python lacks.")
+    print("  Fix: " + command)
+    if args.no_install_tk:
+        return False
+    if not args.install_tk:
+        if not sys.stdin.isatty():
+            print("  (non-interactive: run with --install-tk to do this for you)")
+            return False
+        try:
+            answer = input("Run it now? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer not in ("y", "yes"):
+            return False
+    print("  running: " + command)
+    try:
+        rc = subprocess.run(command.split(), timeout=900).returncode
+    except Exception as exc:
+        print("  could not run it: " + str(exc))
+        return False
+    if rc != 0:
+        print("  it exited with status " + str(rc) + "; run it by hand and retry.")
+        return False
+    if not runner.have_tk():
+        print("  installed, but this Python (" + sys.executable + ") still cannot "
+              "import tkinter - it may not be the system Python.")
+        return False
+    print("  tkinter installed.")
+    return True
 
 
 def cmd_remove(args):
@@ -261,6 +311,10 @@ def main(argv=None):
     ap.add_argument("--no-hooks", action="store_true")
     ap.add_argument("--no-autostart", action="store_true")
     ap.add_argument("--no-panel", action="store_true")
+    ap.add_argument("--install-tk", action="store_true",
+                    help="install tkinter without asking, if a package can")
+    ap.add_argument("--no-install-tk", action="store_true",
+                    help="never offer to install tkinter")
     args = ap.parse_args(argv)
 
     if args.check:

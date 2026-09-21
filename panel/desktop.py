@@ -7,10 +7,12 @@ offers portably:
     play_wav(data)      - play a WAV held in memory
 
 Windows goes through :mod:`winutil` (ctypes, always available). macOS uses
-``osascript`` and ``afplay``; Linux uses ``wmctrl``/``xdotool`` and whichever
-of ``paplay``/``aplay``/``ffplay`` is installed. Everything degrades to a
-no-op that reports failure rather than raising, so the panel still runs on a
-box with none of these present.
+``osascript`` and ``afplay``. Linux talks to the X server itself through
+:mod:`x11util` (ctypes over libX11, present wherever X windows are), falling
+back to ``wmctrl``/``xdotool`` for what that cannot see, and plays sound with
+whichever of ``paplay``/``aplay``/``ffplay`` is installed. Everything degrades
+to a no-op that reports failure rather than raising, so the panel still runs
+on a box with none of these present.
 """
 
 import os
@@ -27,6 +29,21 @@ _MAX_DEPTH = 12
 
 if IS_WIN:
     import winutil
+
+# x11util is part of the hook payload, so it lives beside the hooks: one level
+# up when staged, in ../hooks in the repo. Both are on sys.path once panel.py
+# has run; add them here too so this module works when imported on its own.
+_here = os.path.dirname(os.path.abspath(__file__))
+for _candidate in (os.path.dirname(_here), os.path.join(os.path.dirname(_here), "hooks")):
+    if _candidate not in sys.path:
+        sys.path.append(_candidate)
+try:
+    import x11util
+except Exception:
+    x11util = None
+
+# Titles of windows focused through X11, so window_title() can name them.
+_x11_titles = {}
 
 
 def _run(args, timeout=4):
@@ -96,7 +113,34 @@ def _focus_mac(pid):
     return False, 0
 
 
-def _focus_linux(pid):
+def _focus_x11(pid, hint=0, cwd=""):
+    """Raise the session's window straight through libX11.
+
+    The window is resolved live from the pid's ancestry, so it survives the
+    terminal being restarted. `hint` is the window the hook saw when the
+    session started - used when the ancestry no longer leads anywhere, as long
+    as that window still exists. Returns (ok, wid) or (False, 0).
+    """
+    if x11util is None or not x11util.available():
+        return False, 0
+    found = x11util.windows()
+    wid, _owner = x11util.pick_window(found, x11util.ancestry(pid), cwd)
+    if not wid and hint:
+        titles = {w: t for w, _p, t in found}
+        if int(hint) in titles:
+            wid = int(hint)
+    if not wid:
+        return False, 0
+    title = next((t for w, _p, t in found if w == wid), "")
+    _x11_titles[wid] = title
+    return x11util.activate(wid), wid
+
+
+def _focus_linux(pid, hint=0, cwd=""):
+    ok, wid = _focus_x11(pid, hint, cwd)
+    if wid:
+        return ok, wid
+
     wmctrl = shutil.which("wmctrl")
     xdotool = shutil.which("xdotool")
     if not wmctrl and not xdotool:
@@ -154,7 +198,7 @@ def focus_session(pid, hwnd_hint=0, cwd=""):
     if IS_MAC:
         return _focus_mac(pid)
     if IS_LINUX:
-        return _focus_linux(pid)
+        return _focus_linux(pid, hwnd_hint, cwd)
     return False, 0
 
 
@@ -166,6 +210,8 @@ def foreground_window():
     """
     if IS_WIN:
         return winutil.foreground_window()
+    if IS_LINUX and x11util is not None:
+        return x11util.active_window()
     return 0
 
 
@@ -187,6 +233,13 @@ def window_title(handle):
         return winutil.window_title(handle)
     if not handle:
         return ""
+    try:
+        if int(handle) <= 0:
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    if handle in _x11_titles:
+        return _x11_titles[handle]
     r = _run(["ps", "-p", str(handle), "-o", "comm="])
     if r and r.returncode == 0:
         return os.path.basename(r.stdout.strip())
@@ -200,6 +253,8 @@ def can_focus():
     if IS_MAC:
         return shutil.which("osascript") is not None
     if IS_LINUX:
+        if x11util is not None and x11util.available():
+            return True
         return bool(shutil.which("wmctrl") or shutil.which("xdotool"))
     return False
 
@@ -207,6 +262,8 @@ def can_focus():
 def focus_hint():
     """What the user could install to make click-to-focus work."""
     if IS_LINUX and not can_focus():
+        if not os.environ.get("DISPLAY"):
+            return "click-to-focus needs an X11 display (or XWayland) to find windows"
         return "install wmctrl or xdotool for click-to-focus"
     if IS_MAC:
         return "grant Accessibility permission to your terminal for click-to-focus"

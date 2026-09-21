@@ -57,6 +57,48 @@ def test_event_to_light_mapping():
         eq(st.sessions["a"]["state"], want, event)
 
 
+def test_the_hosts_desktop_panel_report_is_kept_and_published():
+    """Only the host knows why the desktop panel is not on screen; the browser
+    panel learns it from the snapshot."""
+    st = fresh()
+    eq(st.snapshot()["desktop_panel"], None, "nothing known yet")
+    st.apply(_ev(session_id="a", event="SessionStart",
+                 panel={"state": "no_tk", "hint": "sudo apt install -y python3-tk",
+                        "python": "/usr/bin/python3", "platform": "linux"}))
+    got = st.snapshot()["desktop_panel"]
+    eq(got["state"], "no_tk")
+    eq(got["hint"], "sudo apt install -y python3-tk")
+    eq(got["python"], "/usr/bin/python3")
+    ok(got["at"] > 0, "stamped when it arrived")
+    # The newest report wins, and a hook that sends none changes nothing.
+    st.apply(_ev(session_id="a", event="Stop", panel={"state": "running"}))
+    eq(st.snapshot()["desktop_panel"]["state"], "running")
+    st.apply(_ev(session_id="a", event="Stop"))
+    eq(st.snapshot()["desktop_panel"]["state"], "running")
+    # SessionEnd carries it too - it may be the last hook a machine fires.
+    st.apply(_ev(session_id="a", event="SessionEnd", panel={"state": "quit"}))
+    eq(st.snapshot()["desktop_panel"]["state"], "quit")
+
+
+def test_a_hostile_panel_report_is_reduced_to_bounded_strings():
+    """It is rendered in the browser, so nothing but short strings under the
+    known keys may get through."""
+    st = fresh()
+    st.apply(_ev(panel={"state": "no_tk", "hint": "x" * 5000,
+                        "python": ["not", "a", "string"], "extra": "dropped",
+                        "platform": 7}))
+    got = st.snapshot()["desktop_panel"]
+    eq(set(got), {"state", "hint", "at"})
+    eq(len(got["hint"]), _srv().PANEL_REPORT_MAX)
+    # No usable state: ignored rather than blanking what we knew.
+    st.apply(_ev(panel={"hint": "no state"}))
+    eq(st.snapshot()["desktop_panel"]["state"], "no_tk")
+    # Anything that is not a dict is refused at the model boundary (a 422 the
+    # hook shrugs off), and the cleaner itself has nothing to say about it.
+    eq(_srv().clean_panel_report("a string"), None)
+    eq(_srv().clean_panel_report({"state": 3}), None)
+
+
 def test_session_end_removes_the_row():
     st = fresh()
     st.apply(_ev(session_id="a", event="SessionStart"))

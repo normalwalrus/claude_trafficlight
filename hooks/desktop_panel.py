@@ -20,6 +20,14 @@ Three things stop it being a nuisance:
   to start one again until the next `docker compose up` writes a later stamp.
   Collapsing to the badge is the everyday gesture, and the panel remembers
   that by itself - an auto-started panel comes back exactly as you left it.
+
+And one thing stops it being a mystery: when the panel *cannot* start - the
+host's Python has no tkinter, which is the normal state of a Debian or Ubuntu
+box and of Homebrew's Python - the hook says so instead of giving up quietly.
+It reports what happened to the server, so the browser panel can show the
+one-line fix, and it posts a single desktop notification per `docker compose
+up`. Nothing in the container can install a package on your machine, so this
+is the closest `docker compose up` can get to doing it for you.
 """
 
 import json
@@ -41,6 +49,11 @@ PANEL = os.path.join(PANEL_DIR, "panel.py")
 # Written by the container on every startup, and by the panel when you quit.
 STARTED_STAMP = os.path.join(PAYLOAD_DIR, "panel-started.json")
 QUIT_STAMP = os.path.join(PAYLOAD_DIR, "panel-quit.json")
+# Written when the "tkinter is missing" notification has been shown, so it is
+# shown once per `docker compose up` rather than once per hook.
+NOTICE_STAMP = os.path.join(PAYLOAD_DIR, "panel-notice.json")
+
+APP_NAME = "Claude Traffic Light"
 
 
 def _stamp(path):
@@ -129,6 +142,151 @@ def have_tk():
         return False
 
 
+# --- saying so when it cannot start ------------------------------------------
+
+
+def _os_release_ids():
+    """The distribution and its family, lower-cased: ["pop", "ubuntu", "debian"]."""
+    ids = []
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as fh:
+            for line in fh:
+                key, _, value = line.partition("=")
+                if key.strip() in ("ID", "ID_LIKE"):
+                    ids.extend(value.strip().strip('"').strip("'").lower().split())
+    except OSError:
+        pass
+    return ids
+
+
+def tk_install_command(platform=None, ids=None, exe=None):
+    """The command that would give this host's Python tkinter, or "".
+
+    A runnable string, not prose - install.py offers to run it. Empty when
+    there is nothing sensible to run: on Windows tkinter comes with the
+    python.org installer and is only missing when it was unticked.
+    """
+    platform = sys.platform if platform is None else platform
+    if platform == "darwin":
+        exe = sys.executable if exe is None else exe
+        exe = (exe or "").lower()
+        if "/homebrew/" in exe or "/usr/local/cellar/" in exe or "/usr/local/opt/" in exe:
+            return "brew install python-tk"
+        return ""
+    if not platform.startswith("linux"):
+        return ""
+    ids = _os_release_ids() if ids is None else [str(i).lower() for i in ids]
+    for name in ids:
+        if name in ("debian", "ubuntu", "pop", "linuxmint", "elementary",
+                    "zorin", "kali", "raspbian", "neon"):
+            return "sudo apt install -y python3-tk"
+        if name in ("fedora", "rhel", "centos", "rocky", "almalinux", "nobara"):
+            return "sudo dnf install -y python3-tkinter"
+        if name in ("arch", "manjaro", "endeavouros", "cachyos", "garuda"):
+            return "sudo pacman -S --needed tk"
+        if name in ("opensuse", "opensuse-tumbleweed", "opensuse-leap", "suse", "sles"):
+            return "sudo zypper install -y python3-tk"
+        if name == "alpine":
+            return "sudo apk add python3-tkinter"
+        if name in ("void",):
+            return "sudo xbps-install -S python3-tkinter"
+        if name in ("nixos",):
+            return ""
+    return ""
+
+
+def tk_install_hint(platform=None, ids=None, exe=None):
+    """One line a person can act on. Always says something."""
+    platform = sys.platform if platform is None else platform
+    command = tk_install_command(platform, ids, exe)
+    if command:
+        return command
+    if platform == "darwin":
+        return ("install Python from python.org, which includes tkinter, "
+                "or 'brew install python-tk' for a Homebrew Python")
+    if platform.startswith("linux"):
+        return "install your distribution's tkinter package for Python 3 (often python3-tk)"
+    if platform == "win32":
+        return "re-run the Python installer, choose Modify, and tick 'tcl/tk and IDLE'"
+    return "install tkinter for this Python"
+
+
+def report():
+    """What happened to the panel on this host, for the server.
+
+    The hook sends this with every event. It is the only way the browser panel
+    can know why the desktop one never appeared: the reasons are all on the
+    host, and the container cannot see any of them.
+    """
+    if os.environ.get("CLAUDE_LIGHT_PANEL", "1") in ("0", "false", "no"):
+        return {"state": "off"}
+    if not os.path.exists(PANEL):
+        return {"state": "unstaged"}
+    if not have_tk():
+        return {
+            "state": "no_tk",
+            "hint": tk_install_hint(),
+            "python": sys.executable or "",
+            "platform": sys.platform,
+        }
+    if was_quit():
+        return {"state": "quit"}
+    if running():
+        return {"state": "running"}
+    return {"state": "stopped"}
+
+
+def _notify(title, body):
+    """Post a desktop notification, without waiting for it. Linux and macOS
+    only: Windows has no one-liner for this, and the browser banner is there.
+    Returns True if something was launched."""
+    import shutil
+    import subprocess
+
+    args = None
+    if sys.platform.startswith("linux"):
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return False
+        if shutil.which("notify-send"):
+            args = ["notify-send", "--app-name=" + APP_NAME,
+                    "--icon=dialog-information", title, body]
+    elif sys.platform == "darwin":
+        if shutil.which("osascript"):
+            script = ('display notification "%s" with title "%s"'
+                      % (body.replace('"', "'"), title.replace('"', "'")))
+            args = ["osascript", "-e", script]
+    if not args:
+        return False
+    try:
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+    except Exception:
+        return False
+    return True
+
+
+def notify_missing_tk(post=None):
+    """Say once, on the desktop, that the panel wants tkinter.
+
+    Once per `docker compose up`: that rewrites the started stamp, and a notice
+    older than it has not been shown for this start. Every hook after the first
+    costs one stat and says nothing.
+    """
+    post = _notify if post is None else post
+    if _stamp(NOTICE_STAMP) >= _stamp(STARTED_STAMP):
+        return False
+    try:
+        with open(NOTICE_STAMP, "w", encoding="utf-8") as fh:
+            json.dump({"at": time.time()}, fh)
+    except OSError:
+        return False        # cannot remember having said it, so do not say it
+    hint = tk_install_hint()
+    return bool(post(APP_NAME + ": the desktop panel needs tkinter",
+                     "This Python has no tkinter, so only the browser panel is "
+                     "running. Fix: " + hint + " - then start a new Claude "
+                     "session."))
+
+
 def interpreter():
     """The interpreter to launch with - pythonw where there is one, so no
     console flashes up behind the panel."""
@@ -151,7 +309,15 @@ def ensure_running():
         return False
     if not os.path.exists(PANEL):
         return False           # not staged: this machine did not ask for it
-    if was_quit() or running() or not have_tk():
+    if not have_tk():
+        # The one failure worth interrupting for: the user asked for the panel
+        # and this machine cannot draw it. Said once per docker compose up.
+        try:
+            notify_missing_tk()
+        except Exception:
+            pass
+        return False
+    if was_quit() or running():
         return False
     exe = interpreter()
     if not exe:
@@ -181,7 +347,9 @@ def main(argv):
         print("running: " + ("yes" if running() else "no"))
         print("quit:    " + ("yes, until the next docker compose up"
                              if was_quit() else "no"))
-        print("tkinter: " + ("yes" if have_tk() else "no"))
+        print("tkinter: " + ("yes" if have_tk() else
+                             "no  (fix: " + tk_install_hint() + ")"))
+        print("python:  " + (sys.executable or "?"))
         return 0
     print("started" if ensure_running() else "not started (see --status)")
     return 0

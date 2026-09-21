@@ -126,7 +126,31 @@ def read_payload() -> dict:
         return {}
 
 
-# --- terminal window discovery (Windows, best effort) ------------------------
+# --- terminal window discovery (best effort) ---------------------------------
+
+
+def find_terminal_posix() -> tuple:
+    """The Linux and macOS half of find_terminal.
+
+    Under X11 the window is found the same way as on Windows: the nearest
+    ancestor that owns a top-level window, matched by _NET_WM_PID. Where
+    nothing can be seen - macOS, a Wayland-native terminal, no display - the
+    answer is (0, pid) with the nearest ancestor that will outlive this hook,
+    normally Claude itself. That is enough for the panel to climb the process
+    tree from later; os.getppid() is a shell that is gone before it can.
+    """
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import x11util
+
+        chain = x11util.ancestry(os.getpid())
+        if x11util.available():
+            hwnd, owner = x11util.pick_window(x11util.windows(), chain)
+            if hwnd:
+                return hwnd, owner
+        return 0, x11util.durable_owner(chain, skip=1)
+    except Exception:
+        return 0, 0
 
 
 def find_terminal() -> tuple:
@@ -139,7 +163,7 @@ def find_terminal() -> tuple:
     window owner is what the panel can still resolve later.
     """
     if sys.platform != "win32":
-        return 0, 0
+        return find_terminal_posix()
     try:
         import ctypes
         from ctypes import wintypes
@@ -252,9 +276,10 @@ def cached_terminal(session_id: str, event: str) -> tuple:
         pass
     hwnd, owner = find_terminal()
     if not hwnd:
-        # Nothing found - the window may simply not exist yet (SessionStart
-        # fires early). Don't cache the failure or we'd never look again.
-        return 0, 0
+        # No window found - it may simply not exist yet (SessionStart fires
+        # early). Don't cache the failure or we'd never look again. The owner
+        # is still worth passing on: it is a pid the panel can climb from.
+        return 0, owner
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -331,11 +356,15 @@ def main() -> int:
 
     # The same reasoning for the desktop panel: a container cannot draw a
     # window, so the hook is the only thing that can put one on your screen.
-    # Does nothing unless the container staged it.
+    # Does nothing unless the container staged it. What happened - running,
+    # quit, or impossible because this Python has no tkinter - goes to the
+    # server, so the browser panel can say why the desktop one never appeared.
+    panel = None
     try:
         import desktop_panel
 
         desktop_panel.ensure_running()
+        panel = desktop_panel.report()
     except Exception:
         pass
 
@@ -354,6 +383,7 @@ def main() -> int:
         "tool": tool,
         "idle": idle,
         "usage": usage,
+        "panel": panel,
     }
 
     try:

@@ -369,6 +369,51 @@ def test_a_saved_position_off_screen_is_clamped_back_into_view():
            "pos=%r landed at y=%d off a %dpx screen" % (pos, r["y"], r["screen"][1]))
 
 
+def test_with_nothing_saved_the_panel_starts_in_the_middle_of_its_monitor():
+    r = in_subprocess("{}", "pos")
+    ok(r.get("ok"), r.get("err"))
+    mx, my, mw, mh = r["monitor"]
+    eq(r["x"], mx + (mw - P.WIDTH) // 2)
+    ok(abs(r["y"] - (my + (mh - r["h"]) // 2)) <= 2,
+       "y=%d is not centred for a %dpx window on a %dpx-tall monitor at y=%d"
+       % (r["y"], r["h"], mh, my))
+
+
+XRANDR = """Monitors: 2
+ 0: +*eDP-1 1920/344x1080/194+2560+119  eDP-1
+ 1: +DP-2 2560/596x1440/336+0+0  DP-2
+"""
+
+
+def test_xrandr_output_is_parsed_into_monitors():
+    eq(P.parse_monitors(XRANDR), [(2560, 119, 1920, 1080, True), (0, 0, 2560, 1440, False)])
+    eq(P.parse_monitors(""), [])
+    eq(P.parse_monitors("xrandr: command not found"), [])
+
+
+def test_the_monitor_under_the_pointer_wins_then_the_primary():
+    found = P.parse_monitors(XRANDR)
+    eq(P.pick_monitor(found, (100, 100)), (0, 0, 2560, 1440))
+    eq(P.pick_monitor(found, (3000, 500)), (2560, 119, 1920, 1080))
+    # pointer nowhere useful: the primary
+    eq(P.pick_monitor(found, (-1, -1)), (2560, 119, 1920, 1080))
+    # no primary marked: the first
+    eq(P.pick_monitor([(0, 0, 800, 600, False), (800, 0, 800, 600, False)], (-1, -1)),
+       (0, 0, 800, 600))
+    eq(P.pick_monitor([], (-1, -1)), None)
+
+
+def test_without_monitor_information_the_whole_screen_is_used():
+    p = panel()
+    saved = P.monitors
+    P.monitors = lambda: []
+    try:
+        eq(p.monitor_bounds(),
+           (0, 0, p.root.winfo_screenwidth(), p.root.winfo_screenheight()))
+    finally:
+        P.monitors = saved
+
+
 def test_a_valid_saved_position_is_honoured():
     r = in_subprocess(json.dumps({"pos": [200, 300]}), "pos")
     eq((r["x"], r["y"]), (200, 300))

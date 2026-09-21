@@ -312,6 +312,25 @@
     color: var(--dim); font-size: 13px;
   }
 
+  /* The desktop panel could not start on the host, and the host said why.
+     One line with the fix in it, dismissable, and never shown while offline:
+     the report is only as current as the connection. */
+  .notice {
+    display: flex; align-items: baseline; gap: 8px;
+    margin: 8px 0 2px; padding: 8px 10px;
+    background: var(--menu-bg); border: 1px solid var(--border);
+    border-left: 3px solid var(--orange); border-radius: 6px;
+    color: var(--fg); font-size: 12px; line-height: 1.5;
+  }
+  .notice span { flex: 1; }
+  .notice kbd { user-select: all; white-space: nowrap; }
+  .notice button {
+    background: none; border: 0; color: var(--dim); cursor: pointer;
+    font: inherit; font-size: 15px; line-height: 1; padding: 0 2px;
+  }
+  .notice button:hover { color: var(--fg); }
+  body.pip .notice { display: none; }
+
   /* Nothing is arriving any more, so nothing on screen can be trusted: the
      rows are the last thing we were told, which may have been a while ago.
      Every lamp goes out and the rows fade, because a panel that keeps showing
@@ -367,6 +386,10 @@
     </label>
   </section>
 
+  <div class="notice" id="notice" hidden>
+    <span id="noticeText"></span>
+    <button id="noticeClose" type="button" title="Dismiss">&times;</button>
+  </div>
   <ul id="rows"></ul>
   <div class="empty" id="empty">Waiting for Claude sessions&hellip;</div>
 
@@ -374,9 +397,10 @@
     Left lamp = working &middot; middle = waiting on you &middot;
     right = done. (Some themes recolour the lamps; position is what
     stays constant.)<br>
-    Click a row for tokens and activity. For an always-on-top window that can
-    also focus the right terminal, run
-    <kbd>python run.py</kbd> on the host.
+    Click a row for tokens and activity. The always-on-top desktop panel, which
+    can also focus the right terminal, starts with your next Claude session
+    when the host has Python with tkinter; <kbd>python run.py</kbd> starts it
+    by hand.
   </footer>
 </div>
 
@@ -393,6 +417,8 @@
   // where document.getElementById returns null and every later lookup fails.
   const panelEl = document.querySelector(".panel");
   const themeSel = document.getElementById("setTheme");
+  const noticeEl   = document.getElementById("notice");
+  const noticeText = document.getElementById("noticeText");
 
   let sessions = [];
   let clockOffset = 0;          // server clock minus ours
@@ -580,6 +606,7 @@
 
   function render() {
     const now = Date.now() / 1000 + clockOffset;
+    noticeEl.hidden = !connected || !noticeKey;
     emptyEl.hidden = sessions.length > 0;
     emptyEl.textContent = connected
       ? "Waiting for Claude sessions…"
@@ -840,9 +867,47 @@
     }
   }
 
+  // --- why the desktop panel is not on screen
+  // The hook reports what became of the desktop panel with every event. The
+  // one report worth a banner is "this host's Python has no tkinter", because
+  // that is the one thing docker compose up cannot fix and the user would
+  // otherwise never learn why the window never appeared. Dismissing it is
+  // remembered per fix, so a different Python or distro would surface again.
+  let noticeKey = "";
+  function applyNotice(report) {
+    let key = "", html = "";
+    if (report && report.state === "no_tk") {
+      const hint = String(report.hint || "install tkinter for this Python");
+      const py = String(report.python || "");
+      key = "no_tk|" + py + "|" + hint;
+      html = "The desktop panel could not start: " +
+        (py ? "<kbd>" + esc(py) + "</kbd> on this machine" : "this machine's Python") +
+        " has no tkinter. Fix: <kbd>" + esc(hint) + "</kbd>, then start a new " +
+        "Claude session. The browser panel keeps working either way.";
+    }
+    let dismissed = "";
+    try { dismissed = localStorage.getItem("clt.notice.dismissed") || ""; } catch (_) { /* fine */ }
+    if (key && key === dismissed) key = "";
+    if (key !== noticeKey) {
+      noticeKey = key;
+      noticeText.innerHTML = html;
+    }
+  }
+  function esc(text) {
+    return String(text).replace(/[&<>"']/g, c => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[c]);
+  }
+  document.getElementById("noticeClose").addEventListener("click", () => {
+    try { localStorage.setItem("clt.notice.dismissed", noticeKey); } catch (_) { /* fine */ }
+    noticeKey = "";
+    render();
+  });
+
   function onSnapshot(data) {
     clockOffset = (Number(data.now) || Date.now() / 1000) - Date.now() / 1000;
     applySettings(data.settings);
+    applyNotice(data.desktop_panel);
     sessions = Array.isArray(data.sessions) ? data.sessions : [];
 
     for (const s of sessions) {

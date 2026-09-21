@@ -24,6 +24,11 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PANEL = os.path.join(ROOT, "panel", "panel.py")
 DEFAULT_URL = "http://127.0.0.1:8787"
 
+# The hook-side launcher knows which package gives this host tkinter; the
+# hint printed here must be the same one the browser panel shows.
+sys.path.insert(0, os.path.join(ROOT, "hooks"))
+import desktop_panel  # noqa: E402
+
 
 def server_url():
     return os.environ.get("CLAUDE_LIGHT_URL", DEFAULT_URL).rstrip("/")
@@ -107,11 +112,13 @@ def have_tk():
 
 
 def tk_install_hint():
-    if sys.platform == "darwin":
-        return "brew install python-tk    (or use python.org's installer)"
-    if sys.platform.startswith("linux"):
-        return "sudo apt install python3-tk    (or your distro's equivalent)"
-    return "reinstall Python with the 'tcl/tk' option enabled"
+    """One line that fixes a missing tkinter on this host."""
+    return desktop_panel.tk_install_hint()
+
+
+def tk_install_command():
+    """The runnable form of the hint, or "" where there is no one command."""
+    return desktop_panel.tk_install_command()
 
 
 def panel_running():

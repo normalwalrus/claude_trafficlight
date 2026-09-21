@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from harness import eq, ok
+from harness import Skip, eq, ok
 
 import desktop_panel as D
 
@@ -26,18 +26,23 @@ class _Sandbox:
     def __enter__(self):
         self.tmp = tempfile.mkdtemp(prefix="clt-panel-")
         self.saved = (D.LOCK, D.PAYLOAD_DIR, D.PANEL_DIR, D.PANEL,
-                      D.STARTED_STAMP, D.QUIT_STAMP)
+                      D.STARTED_STAMP, D.QUIT_STAMP, D.NOTICE_STAMP, D.have_tk)
         D.LOCK = os.path.join(self.tmp, "panel.lock")
         D.PAYLOAD_DIR = self.tmp
         D.PANEL_DIR = os.path.join(self.tmp, "panel")
         D.PANEL = os.path.join(D.PANEL_DIR, "panel.py")
         D.STARTED_STAMP = os.path.join(self.tmp, "panel-started.json")
         D.QUIT_STAMP = os.path.join(self.tmp, "panel-quit.json")
+        D.NOTICE_STAMP = os.path.join(self.tmp, "panel-notice.json")
         return self
 
     def __exit__(self, *exc):
         (D.LOCK, D.PAYLOAD_DIR, D.PANEL_DIR, D.PANEL,
-         D.STARTED_STAMP, D.QUIT_STAMP) = self.saved
+         D.STARTED_STAMP, D.QUIT_STAMP, D.NOTICE_STAMP, D.have_tk) = self.saved
+
+    def tk(self, present):
+        """Pretend tkinter is, or is not, importable."""
+        D.have_tk = lambda: present
 
     def stage(self):
         os.makedirs(D.PANEL_DIR, exist_ok=True)
@@ -157,7 +162,128 @@ def test_it_prefers_a_windowless_interpreter():
 
 
 def test_tkinter_is_checked_before_launching():
+    """have_tk() must agree with a real import: it is the check that decides
+    between launching a panel and telling the user how to make one possible."""
+    try:
+        import tkinter  # noqa: F401
+    except Exception:
+        eq(D.have_tk(), False, "no tkinter here, and it must say so")
+        raise Skip("no tkinter on this host, and have_tk() says so")
     eq(D.have_tk(), True, "the test runner has tkinter, so this must say so")
+
+
+# --- saying why it is not on screen -----------------------------------------
+
+
+def test_the_report_names_each_reason_the_panel_is_absent():
+    """The browser panel shows this, so every way of ending up without a
+    desktop panel has to read differently."""
+    with _Sandbox() as box:
+        box.tk(True)
+        eq(D.report()["state"], "unstaged", "nothing staged")
+        box.stage()
+        eq(D.report()["state"], "stopped", "staged, nothing running")
+        D.touch_lock()
+        eq(D.report()["state"], "running")
+        D.clear_lock()
+        box.stamp(D.STARTED_STAMP, time.time() - 10)
+        box.stamp(D.QUIT_STAMP, time.time())
+        eq(D.report()["state"], "quit")
+        os.environ["CLAUDE_LIGHT_PANEL"] = "0"
+        try:
+            eq(D.report()["state"], "off")
+        finally:
+            os.environ.pop("CLAUDE_LIGHT_PANEL", None)
+
+
+def test_a_missing_tkinter_is_reported_with_the_fix():
+    with _Sandbox() as box:
+        box.stage()
+        box.tk(False)
+        got = D.report()
+        eq(got["state"], "no_tk")
+        ok(got["hint"], "a fix must always be offered")
+        eq(got["python"], sys.executable, "which interpreter lacks it")
+        # ...and it beats every other reason: nothing else matters if the
+        # panel cannot be drawn at all.
+        D.touch_lock()
+        eq(D.report()["state"], "no_tk")
+
+
+def test_the_fix_matches_the_distribution():
+    """The command has to be the one that works on that box - a Fedora user
+    told to run apt has learned nothing."""
+    linux = "linux"
+    eq(D.tk_install_command(linux, ["pop", "ubuntu", "debian"]),
+       "sudo apt install -y python3-tk")
+    eq(D.tk_install_command(linux, ["fedora"]), "sudo dnf install -y python3-tkinter")
+    eq(D.tk_install_command(linux, ["arch"]), "sudo pacman -S --needed tk")
+    eq(D.tk_install_command(linux, ["opensuse-tumbleweed", "opensuse", "suse"]),
+       "sudo zypper install -y python3-tk")
+    eq(D.tk_install_command(linux, ["alpine"]), "sudo apk add python3-tkinter")
+    eq(D.tk_install_command(linux, ["somethingelse"]), "", "unknown: no command")
+    ok("python3-tk" in D.tk_install_hint(linux, ["somethingelse"]),
+       "but still a hint that names the usual package")
+    eq(D.tk_install_command("darwin", exe="/opt/homebrew/bin/python3"),
+       "brew install python-tk")
+    eq(D.tk_install_command("darwin", exe="/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"),
+       "", "python.org's build ships tkinter; nothing to install")
+    ok("python.org" in D.tk_install_hint("darwin", exe="/usr/bin/python3"))
+    eq(D.tk_install_command("win32"), "", "no package manager to call")
+    ok("tcl/tk" in D.tk_install_hint("win32"))
+
+
+def test_the_desktop_notification_is_shown_once_per_compose_up():
+    """Every hook would otherwise say it again, dozens of times a session."""
+    with _Sandbox() as box:
+        box.stage()
+        box.tk(False)
+        shown = []
+        post = lambda title, body: shown.append(body) or True
+        box.stamp(D.STARTED_STAMP, time.time() - 5)
+        ok(D.notify_missing_tk(post), "the first hook after a start says so")
+        eq(len(shown), 1)
+        ok(D.tk_install_hint() in shown[0], "and the fix is in the message")
+        eq(D.notify_missing_tk(post), False, "the next hook is silent")
+        eq(D.notify_missing_tk(post), False)
+        eq(len(shown), 1)
+        # A later docker compose up is a fresh start, and gets one more.
+        box.stamp(D.STARTED_STAMP, time.time() + 1)
+        ok(D.notify_missing_tk(post))
+        eq(len(shown), 2)
+
+
+def test_ensure_running_notifies_rather_than_launching_without_tkinter():
+    with _Sandbox() as box:
+        box.stage()
+        box.tk(False)
+        box.stamp(D.STARTED_STAMP, time.time() - 5)
+        shown = []
+        saved = D._notify
+        D._notify = lambda title, body: shown.append(body) or True
+        try:
+            eq(D.ensure_running(), False, "nothing to launch")
+        finally:
+            D._notify = saved
+        eq(len(shown), 1, "but the user was told, once")
+        ok(not os.path.exists(D.LOCK), "and no lock was claimed for a panel that cannot exist")
+
+
+def test_nothing_is_said_when_the_panel_was_never_wanted():
+    """A machine with TRAFFICLIGHT_DESKTOP_PANEL=0 has no panel files and
+    must not be nagged about tkinter."""
+    with _Sandbox() as box:
+        box.tk(False)
+        box.stamp(D.STARTED_STAMP, time.time() - 5)
+        shown = []
+        saved_notify = D.notify_missing_tk
+        D.notify_missing_tk = lambda post=None: shown.append(1)
+        try:
+            eq(D.ensure_running(), False)
+        finally:
+            D.notify_missing_tk = saved_notify
+        eq(shown, [])
+        eq(D.report()["state"], "unstaged")
 
 
 def test_a_started_stamp_is_only_written_when_the_container_starts():
