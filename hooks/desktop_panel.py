@@ -128,6 +128,50 @@ def clear_lock():
         pass
 
 
+def owner_pid():
+    """The live pid currently holding a fresh panel lock, or 0.
+
+    Unlike running(), which answers "is a panel up?" and errs towards yes, this
+    names the holder so a panel can tell whether the lock is *its own* or
+    another panel's. 0 when the lock is missing, stale, unreadable, or its
+    holder has exited.
+    """
+    try:
+        age = time.time() - os.path.getmtime(LOCK)
+    except OSError:
+        return 0
+    if age > LOCK_STALE:
+        return 0
+    try:
+        with open(LOCK, "r", encoding="utf-8") as fh:
+            pid = int((fh.read().strip() or "0").split(",")[0])
+    except Exception:
+        return 0
+    if pid <= 0:
+        return 0
+    try:
+        import session_watch
+
+        return pid if session_watch.pid_alive(pid) else 0
+    except Exception:
+        return 0
+
+
+def should_yield(mypid):
+    """True when another, older panel already owns the lock, so this one should
+    stand down.
+
+    Duplicates can still be started - two hooks firing in the instant before a
+    panel claims the lock, or a panel that stalled long enough for its lock to
+    go stale and a replacement to spawn. Exactly one should survive, so the rule
+    is deterministic: the lowest live pid wins. Every higher-pid panel yields to
+    it the moment it reads a lower owner, and the lowest never yields, so a
+    cluster of panels collapses to one within a heartbeat or two.
+    """
+    owner = owner_pid()
+    return bool(owner) and owner != mypid and owner < mypid
+
+
 def have_tk():
     """Whether this interpreter can draw a panel at all.
 
@@ -333,10 +377,17 @@ def ensure_running():
     else:
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen([exe, PANEL], **kwargs)
+        proc = subprocess.Popen([exe, PANEL], **kwargs)
     except Exception:
         clear_lock()
         return False
+    # Hand the lock straight to the panel we just started. The pre-claim above
+    # was under this hook's pid, which dies the moment the hook returns - a few
+    # seconds before the panel comes up and starts its own heartbeat. In that
+    # gap running() would read a dead pid and the next hook would start a
+    # second panel. The panel's pid is alive for the whole of that gap, so
+    # writing it closes the window.
+    touch_lock(proc.pid)
     return True
 
 

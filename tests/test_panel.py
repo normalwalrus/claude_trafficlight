@@ -25,6 +25,14 @@ os.environ["CLAUDE_LIGHT_URL"] = "http://127.0.0.1:9"  # nothing listens there
 
 import panel as P  # noqa: E402
 
+# The single-instance lock is a machine-wide file. Point it at a throwaway path
+# so a real panel running on this machine does not make these test panels stand
+# down - and so these tests do not disturb that real panel's lock.
+if P.desktop_panel is not None:
+    _lockdir = tempfile.mkdtemp(prefix="clt-panel-lock-")
+    P.desktop_panel.STATE_DIR = _lockdir
+    P.desktop_panel.LOCK = os.path.join(_lockdir, "panel.lock")
+
 PY = sys.executable
 if PY.lower().endswith("pythonw.exe"):
     PY = PY[: -len("pythonw.exe")] + "python.exe"

@@ -20,6 +20,13 @@ sys.path.insert(0, os.path.join(ROOT, "panel"))
 
 import panel as P  # noqa: E402
 
+# Isolate the machine-wide single-instance lock so this throwaway panel owns its
+# own, rather than standing down to a real panel that may be running here.
+if P.desktop_panel is not None:
+    _lockdir = tempfile.mkdtemp(prefix="clt-panel-lock-")
+    P.desktop_panel.STATE_DIR = _lockdir
+    P.desktop_panel.LOCK = os.path.join(_lockdir, "panel.lock")
+
 
 def main():
     config, mode = sys.argv[1], sys.argv[2]

@@ -91,6 +91,53 @@ def test_a_lock_held_by_a_dead_process_is_ignored():
         ok(not D.running(), "the holder is gone")
 
 
+# --- who owns the lock, and who should stand down? ---------------------------
+
+
+def test_owner_pid_names_a_live_holder():
+    with _Sandbox():
+        D.touch_lock()
+        eq(D.owner_pid(), os.getpid(), "a fresh lock we hold names us")
+
+
+def test_owner_pid_is_zero_without_a_live_fresh_holder():
+    with _Sandbox():
+        eq(D.owner_pid(), 0, "no lock at all")
+        D.touch_lock(dead_pid())
+        eq(D.owner_pid(), 0, "a dead holder owns nothing")
+        D.touch_lock()
+        old = time.time() - D.LOCK_STALE - 5
+        os.utime(D.LOCK, (old, old))
+        eq(D.owner_pid(), 0, "a stale lock owns nothing")
+
+
+def test_a_panel_yields_only_to_an_older_live_owner():
+    with _Sandbox():
+        mypid = os.getpid()
+        # Owner is an older (lower) live pid: stand down. pid 1 (init) is always
+        # alive and always lower than ours.
+        D.touch_lock(1)
+        ok(D.should_yield(mypid), "an older live panel wins")
+        # Owner is us: never yield to ourselves.
+        D.touch_lock(mypid)
+        ok(not D.should_yield(mypid), "we do not yield to our own lock")
+        # Owner is dead, so there is no one to yield to.
+        D.touch_lock(dead_pid())
+        ok(not D.should_yield(mypid), "a dead owner is no owner")
+
+
+def test_a_higher_pid_never_keeps_the_lock_from_a_lower_one():
+    """The rule has to be a total order or two panels could each decide the
+    other should go. Lower pid wins, both ways round."""
+    with _Sandbox():
+        D.touch_lock(1)
+        ok(D.should_yield(10 ** 9), "the higher pid stands down")
+        # And the lower pid, seeing a higher owner, keeps going.
+        D.touch_lock(10 ** 9)                       # a pid that is not running
+        ok(not D.should_yield(os.getpid()),
+           "a higher but dead owner is ignored, so we stay")
+
+
 # --- should we start one at all? ---------------------------------------------
 
 
@@ -159,6 +206,30 @@ def test_it_prefers_a_windowless_interpreter():
             os.path.join(os.path.dirname(sys.executable), "pythonw.exe")):
         ok(os.path.basename(exe).lower().startswith("pythonw"),
            "expected pythonw, got %r" % exe)
+
+
+def test_a_launched_panel_is_handed_the_lock_under_its_own_pid():
+    """The pre-claim is under the hook's pid, which dies the instant the hook
+    returns. If the lock were left that way, a hook firing in the seconds before
+    the panel heartbeats would read a dead pid and start a second panel. So the
+    lock must end up under the panel's own (live) pid."""
+    import subprocess as _sub
+    with _Sandbox() as box:
+        box.stage()
+        box.tk(True)
+        saved_popen, saved_interp = _sub.Popen, D.interpreter
+        D.interpreter = lambda: sys.executable
+
+        class _FakeProc:
+            pid = os.getpid()                 # a pid that is certainly alive
+
+        _sub.Popen = lambda *a, **k: _FakeProc()
+        try:
+            eq(D.ensure_running(), True, "it should launch")
+            eq(D.owner_pid(), os.getpid(),
+               "the lock names the panel we started, not the dead hook")
+        finally:
+            _sub.Popen, D.interpreter = saved_popen, saved_interp
 
 
 def test_tkinter_is_checked_before_launching():

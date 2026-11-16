@@ -559,15 +559,23 @@ class Panel:
         self.SETTINGS_H = int(SETTINGS_H * s)
 
     def _pick_family(self, candidates, default_font):
-        """The first of `candidates` this machine actually has, else Tk's own
-        default for that role.
+        """The first of `candidates` this machine actually has, else the
+        fastest-drawing one it can render.
 
         Two ways a family can count as present: it is in Tk's family list, or -
         because some X builds under-report what Xft can still resolve - Tk says
-        it is what it *would actually use* when asked for it. Falling back to the
-        real family behind TkDefaultFont/TkFixedFont matters: a name Tk does not
-        have drops to a bitmap font, so a bogus "Segoe UI" on Linux looks far
-        worse than Tk's own default sans.
+        it is what it *would actually use* when asked for it.
+
+        When neither holds the panel is on a Tk built without Xft, which sees
+        only core X bitmap fonts. There, asking for a scalable family (Segoe UI,
+        DejaVu Sans) quietly yields a face the X server draws without rescaling -
+        fast, and a clean sans. Resolving instead to Tk's *own* default family
+        hands back the core bitmap (gothic) it rescales glyph by glyph: ~25x
+        slower per string, which on a canvas this text-heavy is what makes the
+        panel redraw slowly enough to lag clicks. So the fallback steps off that
+        slow default face, and only keeps it when no candidate escapes it - not
+        the "default looks safest" case the old code assumed, since here the
+        default face is the slow one.
         """
         from tkinter import font as tkfont
         try:
@@ -585,10 +593,39 @@ class Panel:
                 continue
             if actual and actual.lower() == low:
                 return name
+        return self._off_default_family(candidates, default_font)
+
+    def _off_default_family(self, candidates, default_font):
+        """The first candidate Tk resolves to a different face than its own
+        default, else the default.
+
+        Without Xft the slow, rescaled bitmap is exactly the face behind
+        TkDefaultFont/TkFixedFont, and every candidate resolves either onto it
+        or onto the faster face beside it. Tk names the resolved face through
+        .actual('family'), so a candidate whose face differs from the default's
+        is the one that will not be rescaled per glyph. When they all collapse
+        onto the one face there is nothing faster to pick, so the default
+        stands.
+        """
+        from tkinter import font as tkfont
+
+        def face(family):
+            try:
+                return tkfont.Font(
+                    root=self.root, family=family, size=10).actual("family").lower()
+            except Exception:
+                return ""
+
         try:
-            return tkfont.nametofont(default_font).actual("family")
+            default = tkfont.nametofont(default_font).actual("family")
         except Exception:
             return candidates[0]
+        slow = face(default)
+        for name in candidates:
+            resolved = face(name)
+            if resolved and resolved != slow:
+                return name
+        return default
 
     def resolve_fonts(self):
         """Choose the UI and monospace families once, after the root exists."""
@@ -634,6 +671,7 @@ class Panel:
         self._chime_token = 0   # so a superseded timer cannot fire early
         self.collapsed = bool(self.cfg.get("collapsed", False))
         self._last_heartbeat = 0.0
+        self._standing_down = False
         self._frame_job = None
         self.settings_open = False
         self.slider_hitboxes = []
@@ -1056,10 +1094,17 @@ class Panel:
         except Exception:
             pass
         finally:
-            self.root.after(500, self.tick)
+            # A panel that has stood down has destroyed its window; rescheduling
+            # onto a dead root would only raise. Everything else keeps ticking.
+            if not self._standing_down:
+                try:
+                    self.root.after(500, self.tick)
+                except Exception:
+                    pass
 
     def heartbeat(self):
-        """Say that a panel is running, so the hook does not start a second.
+        """Say that a panel is running, so the hook does not start a second -
+        or stand down if another, older panel is already the one running.
 
         Every few seconds rather than every tick: it is a file write, and the
         hook only cares whether it is recent.
@@ -1070,7 +1115,28 @@ class Panel:
         if now - self._last_heartbeat < HEARTBEAT_SECS:
             return
         self._last_heartbeat = now
+        # A duplicate can slip through - two hooks racing to start a panel, or a
+        # replacement spawned while this one was stalled - and only one should
+        # stay. The lock names its owner; if an older panel holds it, this one
+        # bows out so the screen is never left with two.
+        if desktop_panel.should_yield(os.getpid()):
+            self.stand_down()
+            return
         desktop_panel.touch_lock()
+
+    def stand_down(self):
+        """Close this panel because another already owns the lock.
+
+        It must not write the quit stamp or clear the lock the way a user-driven
+        quit does: the quit stamp would suppress the panel for the rest of the
+        session, and the lock belongs to the panel that won. This simply takes
+        this redundant window off the screen and lets the process exit.
+        """
+        self._standing_down = True
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     # --- drawing ------------------------------------------------------------
 
