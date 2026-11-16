@@ -14,6 +14,13 @@ this does: it reads the registry, checks each pid is still running *and* is
 still the same process that registered it (pids get reused), and posts the
 surviving session ids to the server, which drops every row they do not cover.
 
+The same host-only view settles one more thing the container cannot see: a
+session you suspended with Ctrl-Z. Background a Claude in a terminal and start
+another in the same shell and both keep a registry file with a live pid, so the
+panel would show two - or three - identical rows for the one terminal. A stopped
+process is alive but frozen and cannot be the session you are in, so it is left
+out of the report until it is resumed.
+
 It is started by the hook, never by you, and it is deliberately short-lived:
 one copy at a time, a poll every few seconds, and it exits once the sessions
 are gone or the server stops answering. Closing Claude leaves nothing running.
@@ -154,6 +161,50 @@ def pid_alive(pid, proc_start=""):
     return True
 
 
+def _linux_proc_state(pid):
+    """The single-letter state of a process from /proc, or "" if we cannot read
+    it.
+
+    The format is `pid (comm) state ...`, and comm is an arbitrary string that
+    can hold spaces and parentheses, so the state is the first field after the
+    final ')', never a fixed column.
+    """
+    try:
+        with open("/proc/%d/stat" % pid, "r", encoding="utf-8",
+                  errors="replace") as fh:
+            data = fh.read()
+    except OSError:
+        return ""
+    rparen = data.rfind(")")
+    if rparen < 0:
+        return ""
+    rest = data[rparen + 1:].split()
+    return rest[0] if rest else ""
+
+
+def pid_suspended(pid):
+    """True for a stopped (Ctrl-Z'd) process on Linux, False everywhere else.
+
+    A suspended Claude is alive but frozen: it cannot be the session you are
+    working in, and it cannot do anything that would need you. Leaving its row
+    up is what stacks a second and third identical line under one terminal -
+    you background one session, start another in the same shell, and all of
+    them keep a row. An idle Claude simply waiting on your reply is *sleeping*
+    (state S/D), not stopped, and never counts here; only T/t (job-control
+    stop, trace stop) does. An unreadable state answers False, so an uncertain
+    case keeps the row - the same safe direction pid_alive takes.
+    """
+    if sys.platform == "win32":
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    return _linux_proc_state(pid) in ("T", "t")
+
+
 class Watcher:
     def __init__(self, server=SERVER):
         self.server = server
@@ -163,10 +214,19 @@ class Watcher:
         self.saw_any = False
 
     def sweep(self, now=None):
-        """The session ids to report as live."""
+        """The session ids to report as live.
+
+        A session counts as live only while its process is both running and not
+        suspended: a Claude you Ctrl-Z'd in a terminal is still a process, but
+        it is not a session you are in, and reporting it is exactly what leaves
+        two or three duplicate rows under one terminal. It ages out of `seen`
+        like any other session that stops reporting, so resuming it (fg) brings
+        the row straight back.
+        """
         now = time.time() if now is None else now
         for sid, entry in registry().items():
-            if pid_alive(entry.get("pid"), entry.get("procStart")):
+            pid = entry.get("pid")
+            if pid_alive(pid, entry.get("procStart")) and not pid_suspended(pid):
                 self.seen[sid] = now
         live = [sid for sid, at in self.seen.items() if now - at <= GRACE_SECONDS]
         for sid in [s for s, at in self.seen.items() if now - at > GRACE_SECONDS * 4]:

@@ -63,6 +63,33 @@ def dead_pid():
     return proc.pid
 
 
+class _Suspended:
+    """A child process stopped with SIGSTOP, like a Ctrl-Z'd Claude: alive, but
+    frozen. Resumed and reaped on exit."""
+
+    def __enter__(self):
+        import signal
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc.send_signal(signal.SIGSTOP)
+        # Give the kernel a moment to record the stop before anything reads it.
+        for _ in range(50):
+            if W._linux_proc_state(self.proc.pid) in ("T", "t"):
+                break
+            time.sleep(0.01)
+        return self.proc.pid
+
+    def __exit__(self, *exc):
+        import signal
+        try:
+            self.proc.send_signal(signal.SIGCONT)
+        except Exception:
+            pass
+        self.proc.kill()
+        self.proc.wait()
+
+
 # --- is it alive? ------------------------------------------------------------
 
 
@@ -92,6 +119,27 @@ def test_nonsense_pids_are_treated_as_alive():
         ok(W.pid_alive(value), "%r must not be reported dead" % (value,))
 
 
+# --- is it suspended? --------------------------------------------------------
+
+
+def test_a_running_process_is_not_suspended():
+    ok(not W.pid_suspended(os.getpid()), "our own running pid is not stopped")
+
+
+def test_nonsense_pids_are_not_suspended():
+    for value in (None, "", "abc", 0, -5, {"pid": 1}):
+        ok(not W.pid_suspended(value),
+           "%r must not read as suspended" % (value,))
+
+
+def test_a_ctrl_z_process_reads_as_suspended():
+    if sys.platform == "win32":
+        return                              # no job-control stop on Windows
+    with _Suspended() as pid:
+        ok(W.pid_suspended(pid), "a SIGSTOP'd process must read as suspended")
+        ok(W.pid_alive(pid), "and it is still very much alive")
+
+
 # --- what it reports ---------------------------------------------------------
 
 
@@ -101,6 +149,37 @@ def test_only_sessions_with_a_live_process_are_reported():
         eq(W.Watcher().sweep(), ["mine"],
            "a registry entry whose process is gone must not be reported")
         ok(reg.folder)
+
+
+def test_a_suspended_session_is_not_reported():
+    """Background a Claude in a terminal and start another in the same shell and
+    both have a live pid; the suspended one must not get a row of its own."""
+    if sys.platform == "win32":
+        return
+    with _Suspended() as stopped:
+        with _Registry({"active": {"pid": os.getpid()},
+                        "backgrounded": {"pid": stopped}}) as reg:
+            eq(W.Watcher().sweep(), ["active"],
+               "only the session you are actually in is reported")
+            ok(reg.folder)
+
+
+def test_resuming_a_session_brings_its_row_back():
+    """Once it is no longer stopped it is a live session again, so the next
+    sweep reports it - no registry change needed."""
+    if sys.platform == "win32":
+        return
+    import signal
+    with _Suspended() as pid:
+        with _Registry({"mine": {"pid": pid}}):
+            w = W.Watcher()
+            eq(w.sweep(), [], "stopped: no row")
+            os.kill(pid, signal.SIGCONT)
+            for _ in range(50):
+                if W._linux_proc_state(pid) not in ("T", "t"):
+                    break
+                time.sleep(0.01)
+            eq(w.sweep(), ["mine"], "resumed: the row comes straight back")
 
 
 def test_one_unreadable_sweep_does_not_drop_a_session():
