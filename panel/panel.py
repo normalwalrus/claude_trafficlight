@@ -396,6 +396,71 @@ def monitors():
     return []
 
 
+def parse_workareas(text):
+    """The usable part of each monitor - what is left once the desktop's own
+    bars and docks are taken out - as [(x, y, w, h)], from `xprop -root`.
+
+    GTK desktops publish one rectangle per monitor for each workspace;
+    _NET_WORKAREA is a single rectangle around all of them, so it is only
+    trusted when it is all there is.
+    """
+    props = {}
+    for line in str(text or "").splitlines():
+        m = re.match(r"\s*(_[A-Z0-9_]+)\(CARDINAL\)\s*=\s*([-\d,\s]+)$", line)
+        if m:
+            try:
+                props[m.group(1)] = [int(v) for v in m.group(2).split(",") if v.strip()]
+            except ValueError:
+                pass
+    desk = (props.get("_NET_CURRENT_DESKTOP") or [0])[0]
+    nums = props.get("_GTK_WORKAREAS_D%d" % desk) or props.get("_GTK_WORKAREAS_D0")
+    if not nums:
+        # One rectangle per workspace here; the current one, else the first.
+        nums = props.get("_NET_WORKAREA") or []
+        nums = nums[desk * 4:desk * 4 + 4] or nums[:4]
+    out = []
+    for i in range(0, len(nums) - 3, 4):
+        x, y, w, h = nums[i:i + 4]
+        if w > 0 and h > 0:
+            out.append((x, y, w, h))
+    return out
+
+
+def workareas():
+    """Each monitor's usable area as (x, y, w, h), or [] when the desktop does
+    not say - then only the screen edges are known."""
+    try:
+        if sys.platform.startswith("linux"):
+            text = subprocess.run(["xprop", "-root"], capture_output=True,
+                                  text=True, timeout=2).stdout
+            return parse_workareas(text)
+    except Exception:
+        pass
+    return []
+
+
+def clamp_to_workarea(x, y, w, h, areas):
+    """Move a w x h window at (x, y) down or up so it clears the desktop's
+    bars. Returns the y to use.
+
+    The work area that counts is the one nearest the middle of the window's
+    top edge: a window under a top bar is outside every work area, so "the
+    one it is in" would find nothing.
+    """
+    if not areas:
+        return y
+    cx = x + w // 2
+
+    def distance(a):
+        ax, ay, aw, ah = a
+        dx = max(ax - cx, 0, cx - (ax + aw - 1))
+        dy = max(ay - y, 0, y - (ay + ah - 1))
+        return dx * dx + dy * dy
+
+    _ax, ay, _aw, ah = min(areas, key=distance)
+    return min(max(y, ay), max(ay, ay + ah - h))
+
+
 def pick_monitor(found, pointer):
     """The monitor under the pointer, else the primary, else the first."""
     for x, y, w, h, _primary in found:
@@ -765,6 +830,10 @@ class Panel:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x = min(max(x, self.MV - self.W), sw - self.MV)
         y = min(max(y, 0), max(0, sh - self.HH))
+        # On screen is not enough: the desktop's top bar takes every click
+        # made over it, so a panel left there is drawn but cannot be clicked,
+        # dragged or expanded.
+        y = clamp_to_workarea(x, y, self.W, self.HH, workareas())
         return x, y
 
     def place_window(self):
@@ -1833,7 +1902,13 @@ class Panel:
                     chime.play("green", self.volume, self.sound)
             return
         if self._dragging:
-            self.cfg["pos"] = [self.root.winfo_x(), self.root.winfo_y()]
+            # Dropped under the desktop's top bar it could never be picked up
+            # again, so it is nudged clear before the position is remembered.
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            cx, cy = self.clamp(x, y)
+            if (cx, cy) != (x, y):
+                self.root.geometry("+" + str(cx) + "+" + str(cy))
+            self.cfg["pos"] = [cx, cy]
             save_config(self.cfg)
             self._press = None
             self._dragging = False

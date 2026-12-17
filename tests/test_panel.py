@@ -403,6 +403,37 @@ def test_the_monitor_under_the_pointer_wins_then_the_primary():
     eq(P.pick_monitor([], (-1, -1)), None)
 
 
+XPROP = """_NET_CURRENT_DESKTOP(CARDINAL) = 0
+_NET_WORKAREA(CARDINAL) = 0, 159, 4480, 964, 0, 159, 4480, 964
+_GTK_WORKAREAS_D0(CARDINAL) = 0, 0, 2560, 1440, 2560, 159, 1920, 964
+_NET_WM_NAME(UTF8_STRING) = "GNOME Shell"
+"""
+
+
+def test_xprop_output_is_parsed_into_work_areas():
+    eq(P.parse_workareas(XPROP), [(0, 0, 2560, 1440), (2560, 159, 1920, 964)])
+    # no per-monitor list: the one rectangle around everything
+    eq(P.parse_workareas("_NET_WORKAREA(CARDINAL) = 0, 27, 1920, 1053\n"),
+       [(0, 27, 1920, 1053)])
+    eq(P.parse_workareas(""), [])
+    eq(P.parse_workareas("xprop: unable to open display"), [])
+
+
+def test_a_panel_under_the_top_bar_is_moved_clear_of_it():
+    """The desktop's bar takes the clicks made over it: a badge left there is
+    drawn but can never be clicked or dragged again."""
+    areas = P.parse_workareas(XPROP)
+    # the badge under the laptop's top bar, which runs from y=119 to y=159
+    eq(P.clamp_to_workarea(3613, 128, 84, 26, areas), 159)
+    # and behind the dock at the bottom
+    eq(P.clamp_to_workarea(3613, 1190, 84, 26, areas), 159 + 964 - 26)
+    # already clear: left where it is, on either monitor
+    eq(P.clamp_to_workarea(3613, 400, 84, 26, areas), 400)
+    eq(P.clamp_to_workarea(200, 5, 84, 26, areas), 5)
+    # nothing known about the desktop: nothing changes
+    eq(P.clamp_to_workarea(3613, 128, 84, 26, []), 128)
+
+
 def test_without_monitor_information_the_whole_screen_is_used():
     p = panel()
     saved = P.monitors
